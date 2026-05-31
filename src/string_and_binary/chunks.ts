@@ -483,18 +483,44 @@ export async function splitPiecesRabinKarp(
     minimumChunkSize: number,
     _filename?: string,
     _useSegmenter?: boolean
-) {
-    const plainSplit = doPlainSplit || isTextBlob(dataSrc);
-    // Minimum piece size is 128 bytes for text, 4KB for binary.
-    const minPieceSize = plainSplit ? 128 : 1024 * 4;
-    // For text, split into 20 pieces (5%) on average; for binary, split into 12 pieces on average.
-    // 128 bytes or 5% of the file size, whichever is larger.
-    // Therefore, for a 10KB text file, the average chunk size is 500B; for 1MB, 50KB; for 10MB, 500KB.
-    // If the file is smaller than 128 bytes, the chunk size is 128 bytes. This means that for files smaller than 1KB, the chunk size is 128 bytes.
-    const splitPieceCount = plainSplit ? 20 : 12;
-    const avgChunkSize = Math.max(minPieceSize, Math.floor(dataSrc.size / splitPieceCount));
-    const maxChunkSize = Math.min(absoluteMaxPieceSize, avgChunkSize * 5);
-    const minChunkSize = Math.min(Math.max(Math.floor(avgChunkSize / 4), minimumChunkSize), maxChunkSize);
+): Promise<() => AsyncGenerator<string, void, unknown>> {
+    let plainSplit = doPlainSplit || isTextBlob(dataSrc);
+    const dataSize = dataSrc.size;
+    let chunkUnitPlain = 64; // 64 bytes for text
+    const MAX_CHUNK_COUNT = 500;
+    if (plainSplit) {
+        const isDataSizeTooLargeForPlainSplit = dataSize >= 4 * 1024 * 1024; // 4 MB
+        if (isDataSizeTooLargeForPlainSplit) {
+            // For very large text files, we should increase the chunk size to avoid producing too many chunks, which can cause performance issues in replication and syncing.
+            plainSplit = false;
+        } else {
+            let estimatedChunkCount: number;
+            do {
+                estimatedChunkCount = dataSize / (chunkUnitPlain * 4);
+                if (estimatedChunkCount > MAX_CHUNK_COUNT) {
+                    // If the estimated chunk count is too large, we should increase the chunk size to reduce the number of chunks.
+                    chunkUnitPlain += 32;
+                }
+            } while (estimatedChunkCount > MAX_CHUNK_COUNT);
+        }
+    }
+
+    const chunkUnitBinary = 256 * 1024; // 256KB for binary
+
+    // Use fixed target sizes to keep chunking predictable and avoid overly small binary chunks.
+
+    const fixedAvgChunkSize = plainSplit ? chunkUnitPlain * 4 : chunkUnitBinary * 4; // 256B (in unit) for text, 1MB for binary
+    const fixedMaxChunkSize = plainSplit ? chunkUnitPlain * 16 : chunkUnitBinary * 16; // 1KB for text, 4MB for binary
+    // 4BM is enough. The file might be smaller than 4GB, hence splitting into 4MB chunks will produce at most 4000 chunks, or around.
+    const fixedMinChunkSize = plainSplit ? chunkUnitPlain * 2 : chunkUnitBinary; // 128B for text, 256KB for binary
+    // 30KB is the absolute minimum for Rabin-Karp to work efficiently, as the hash window is 48 bytes and we need enough data to find boundaries.
+    const rkAbsoluteMaxPieceSizeFloor = 30 * 1024;
+
+    const effectiveAbsoluteMaxPieceSize = Math.max(absoluteMaxPieceSize, rkAbsoluteMaxPieceSizeFloor);
+    const maxChunkSize = Math.min(fixedMaxChunkSize, effectiveAbsoluteMaxPieceSize);
+    const minChunkSize = Math.min(Math.max(fixedMinChunkSize, minimumChunkSize), maxChunkSize);
+    const avgChunkSize = Math.min(Math.max(fixedAvgChunkSize, minChunkSize), maxChunkSize);
+
     const windowSize = 48;
 
     // Rabin-Karp chunking illustration:
@@ -578,7 +604,6 @@ export async function splitPiecesRabinKarp(
             if (currentChunkSize >= maxChunkSize) {
                 isBoundaryCandidate = true;
             }
-
             // Extract the chunk.
             if (isBoundaryCandidate) {
                 let isSafeBoundary = true;
